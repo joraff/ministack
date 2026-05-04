@@ -17,6 +17,7 @@ import json
 import logging
 import time
 
+from ministack.core.persistence import load_state
 from ministack.core.responses import (
     AccountScopedDict,
     error_response_json,
@@ -29,10 +30,12 @@ logger = logging.getLogger("organizations")
 
 # Per-master-account state. Each account that calls Organizations gets its
 # own org graph; that mirrors how local-emulator multi-tenancy works.
-_orgs = AccountScopedDict()       # singleton "self" -> Organization dict
-_accounts = AccountScopedDict()   # account_id -> Account dict
-_ous = AccountScopedDict()        # ou_id -> OU dict (with ParentId)
-_roots = AccountScopedDict()      # root_id -> Root dict (single root)
+_orgs = AccountScopedDict()              # singleton "self" -> Organization dict
+_accounts = AccountScopedDict()          # account_id -> Account dict
+_ous = AccountScopedDict()               # ou_id -> OU dict (with ParentId)
+_roots = AccountScopedDict()             # root_id -> Root dict (single root)
+_create_statuses = AccountScopedDict()   # request_id -> CreateAccountStatus dict
+_tags = AccountScopedDict()              # resource_id -> {key: value} tag dict
 
 
 def reset():
@@ -40,6 +43,8 @@ def reset():
     _accounts.clear()
     _ous.clear()
     _roots.clear()
+    _create_statuses.clear()
+    _tags.clear()
 
 
 def get_state():
@@ -48,6 +53,8 @@ def get_state():
         "accounts": copy.deepcopy(_accounts),
         "ous": copy.deepcopy(_ous),
         "roots": copy.deepcopy(_roots),
+        "create_statuses": copy.deepcopy(_create_statuses),
+        "tags": copy.deepcopy(_tags),
     }
 
 
@@ -56,7 +63,9 @@ def restore_state(data):
         return
     for store, key in (
         (_orgs, "orgs"), (_accounts, "accounts"),
-        (_ous, "ous"), (_roots, "roots")
+        (_ous, "ous"), (_roots, "roots"),
+        (_create_statuses, "create_statuses"),
+        (_tags, "tags"),
     ):
         store.clear()
         for k, v in (data.get(key) or {}).items():
@@ -201,16 +210,251 @@ def _delete_organizational_unit(payload):
     return _json(200, {})
 
 
+def _gen_account_id():
+    """Return a random-looking but valid 12-digit AWS account ID."""
+    raw = int(new_uuid().replace("-", ""), 16)
+    return str(raw % 10 ** 12).zfill(12)
+
+
+def _parent_exists(parent_id):
+    """Return True when parent_id refers to an existing root or OU."""
+    return parent_id in _roots or parent_id in _ous
+
+
+def _create_account(payload):
+    _ensure_org()
+    account_name = payload.get("AccountName")
+    email = payload.get("Email")
+    if not account_name or not email:
+        return error_response_json("InvalidInputException",
+                                   "AccountName and Email are required", 400)
+
+    org_id = _orgs["self"]["Id"]
+    master = get_account_id()
+
+    # Generate a unique 12-digit account ID.
+    new_id = _gen_account_id()
+    while new_id in _accounts:
+        new_id = _gen_account_id()
+
+    # New accounts land in the root by default.
+    root_id = next(iter(_roots))
+    now = int(time.time())
+
+    _accounts[new_id] = {
+        "Id": new_id,
+        "Arn": f"arn:aws:organizations::{master}:account/{org_id}/{new_id}",
+        "Email": email,
+        "Name": account_name,
+        "Status": "ACTIVE",
+        "JoinedMethod": "CREATED",
+        "JoinedTimestamp": now,
+        "Path": "/",
+        "_ParentId": root_id,
+    }
+
+    request_id = "car-" + new_uuid().replace("-", "")[:26]
+    status = {
+        "Id": request_id,
+        "AccountId": new_id,
+        "AccountName": account_name,
+        "State": "SUCCEEDED",
+        "RequestedTimestamp": now,
+        "CompletedTimestamp": now,
+    }
+    _create_statuses[request_id] = status
+
+    return _json(200, {"CreateAccountStatus": status})
+
+
+def _close_account(payload):
+    _ensure_org()
+    aid = payload.get("AccountId")
+    if not aid:
+        return error_response_json("InvalidInputException", "AccountId is required", 400)
+
+    master = get_account_id()
+    if aid == master:
+        return error_response_json(
+            "ConstraintViolationException",
+            "CANNOT_CLOSE_MANAGEMENT_ACCOUNT: You attempted to close the management account.",
+            400,
+        )
+
+    a = _accounts.get(aid)
+    if not a:
+        return error_response_json("AccountNotFoundException",
+                                   f"Account {aid} not found", 400)
+
+    if a["Status"] == "SUSPENDED":
+        return error_response_json("AccountAlreadyClosedException",
+                                   f"Account {aid} is already closed", 400)
+
+    a["Status"] = "SUSPENDED"
+    return _json(200, {})
+
+
+def _move_account(payload):
+    _ensure_org()
+    aid = payload.get("AccountId")
+    src_id = payload.get("SourceParentId")
+    dst_id = payload.get("DestinationParentId")
+
+    if not aid or not src_id or not dst_id:
+        return error_response_json(
+            "InvalidInputException",
+            "AccountId, SourceParentId, and DestinationParentId are required",
+            400,
+        )
+
+    a = _accounts.get(aid)
+    if not a:
+        return error_response_json("AccountNotFoundException",
+                                   f"Account {aid} not found", 400)
+
+    if not _parent_exists(src_id):
+        return error_response_json("SourceParentNotFoundException",
+                                   f"Source parent {src_id} not found", 400)
+
+    if not _parent_exists(dst_id):
+        return error_response_json("DestinationParentNotFoundException",
+                                   f"Destination parent {dst_id} not found", 400)
+
+    if a.get("_ParentId") != src_id:
+        return error_response_json(
+            "InvalidInputException",
+            f"Account {aid} is not in the specified source parent {src_id}",
+            400,
+        )
+
+    if src_id == dst_id:
+        return error_response_json("DuplicateAccountException",
+                                   f"Account {aid} is already in the specified destination", 400)
+
+    a["_ParentId"] = dst_id
+    return _json(200, {})
+
+
+def _resource_exists(resource_id):
+    """Return True when resource_id refers to a taggable resource (account, root, or OU)."""
+    return resource_id in _accounts or resource_id in _roots or resource_id in _ous
+
+
+def _tag_resource(payload):
+    _ensure_org()
+    resource_id = payload.get("ResourceId")
+    tags_input = payload.get("Tags")
+    if not resource_id:
+        return error_response_json("InvalidInputException", "ResourceId is required", 400)
+    if tags_input is None:
+        return error_response_json("InvalidInputException", "Tags is required", 400)
+    if not _resource_exists(resource_id):
+        return error_response_json(
+            "TargetNotFoundException",
+            f"We can't find a root, OU, account, or policy with the TargetId that you specified: {resource_id}",
+            400,
+        )
+    # Validate: duplicate keys in this request are not allowed.
+    keys_seen = set()
+    for tag in tags_input:
+        k = tag.get("Key")
+        if not k:
+            return error_response_json("InvalidInputException",
+                                       "Each tag must have a non-empty Key", 400)
+        if k in keys_seen:
+            return error_response_json(
+                "InvalidInputException",
+                f"DUPLICATE_TAG_KEY: Duplicate tag key: {k}",
+                400,
+            )
+        keys_seen.add(k)
+    tag_dict = _tags.get(resource_id) or {}
+    for tag in tags_input:
+        tag_dict[tag["Key"]] = tag.get("Value", "")
+    _tags[resource_id] = tag_dict
+    return _json(200, {})
+
+
+def _list_tags_for_resource(payload):
+    _ensure_org()
+    resource_id = payload.get("ResourceId")
+    if not resource_id:
+        return error_response_json("InvalidInputException", "ResourceId is required", 400)
+    if not _resource_exists(resource_id):
+        return error_response_json(
+            "TargetNotFoundException",
+            f"We can't find a root, OU, account, or policy with the TargetId that you specified: {resource_id}",
+            400,
+        )
+    tag_dict = _tags.get(resource_id) or {}
+    tags = [{"Key": k, "Value": v} for k, v in tag_dict.items()]
+    return _json(200, {"Tags": tags, "NextToken": None})
+
+
+def _describe_create_account_status(payload):
+    _ensure_org()
+    request_id = payload.get("CreateAccountRequestId")
+    if not request_id:
+        return error_response_json("InvalidInputException",
+                                   "CreateAccountRequestId is required", 400)
+    status = _create_statuses.get(request_id)
+    if not status:
+        return error_response_json(
+            "CreateAccountStatusNotFoundException",
+            f"We can't find a create account request with the CreateAccountRequestId "
+            f"that you specified: {request_id}",
+            400,
+        )
+    return _json(200, {"CreateAccountStatus": status})
+
+
+def _list_parents(payload):
+    _ensure_org()
+    child_id = payload.get("ChildId")
+    if not child_id:
+        return error_response_json("InvalidInputException", "ChildId is required", 400)
+
+    # Locate the child in accounts or OUs; roots are not valid children.
+    if child_id in _accounts:
+        parent_id = _accounts[child_id].get("_ParentId")
+    elif child_id in _ous:
+        parent_id = _ous[child_id].get("_ParentId")
+    else:
+        return error_response_json(
+            "ChildNotFoundException",
+            f"We can't find a child with the ChildId that you specified: {child_id}",
+            400,
+        )
+
+    if not parent_id:
+        return _json(200, {"Parents": [], "NextToken": None})
+
+    if parent_id in _roots:
+        parent_type = "ROOT"
+    else:
+        parent_type = "ORGANIZATIONAL_UNIT"
+
+    return _json(200, {"Parents": [{"Id": parent_id, "Type": parent_type}], "NextToken": None})
+
+
 _DISPATCH = {
     "DescribeOrganization": _describe_organization,
     "ListRoots": _list_roots,
     "ListAccounts": _list_accounts,
     "DescribeAccount": _describe_account,
-    "ListOrganizationalUnitsForParent": _list_organizational_units_for_parent,
     "ListAccountsForParent": _list_accounts_for_parent,
+    "ListOrganizationalUnitsForParent": _list_organizational_units_for_parent,
+    "CreateAccount": _create_account,
+    "DescribeCreateAccountStatus": _describe_create_account_status,
+    "CloseAccount": _close_account,
+    "RemoveAccountFromOrganization": _close_account,
+    "MoveAccount": _move_account,
     "CreateOrganizationalUnit": _create_organizational_unit,
     "DescribeOrganizationalUnit": _describe_organizational_unit,
     "DeleteOrganizationalUnit": _delete_organizational_unit,
+    "ListParents": _list_parents,
+    "ListTagsForResource": _list_tags_for_resource,
+    "TagResource": _tag_resource,
 }
 
 
@@ -231,3 +475,9 @@ async def handle_request(method, path, headers, body, query_params):
         return error_response_json("InvalidAction",
                                    f"Operation '{op}' not implemented", 400)
     return fn(payload)
+
+
+# Restore persisted state on module load if persistence is enabled.
+_restored = load_state("organizations")
+if _restored:
+    restore_state(_restored)

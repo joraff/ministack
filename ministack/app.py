@@ -286,6 +286,7 @@ _state_map = {
     "cloudfront_keyvaluestore": "cloudfront_keyvaluestore",
     "resource_groups": "resource_groups",
     "cloudtrail": "cloudtrail",
+    "organizations": "organizations",
 }
 
 SERVICE_NAME_ALIASES = {
